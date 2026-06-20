@@ -1,0 +1,213 @@
+package com.cobwebminer;
+
+import net.minecraft.block.Blocks;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraft.text.Text;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.chunk.WorldChunk;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
+public class CobwebMinerTicker {
+
+    private boolean enabled = false;
+    private int tickCounter = 0;
+    private int totalMined = 0;
+    private static final int SEARCH_INTERVAL = 20;
+    private static final double REACH = 4.5;
+    private static final int SEARCH_RADIUS_CHUNKS = 6;
+    private static final int Y_RANGE = 64;
+
+    private BlockPos currentTarget = null;
+
+    public void toggle(MinecraftClient client) {
+        enabled = !enabled;
+        currentTarget = null;
+        if (client.player != null) {
+            if (enabled) {
+                client.player.sendMessage(
+                        Text.literal("[CobwebMiner] \u00a7aAktiviert \u00a7f- Suche Spinnweben..."), false);
+            } else {
+                client.player.sendMessage(
+                        Text.literal("[CobwebMiner] \u00a7cDeaktiviert \u00a77| Insgesamt abgebaut: \u00a7e" + totalMined), false);
+                totalMined = 0;
+                releaseKeys(client);
+            }
+        }
+    }
+
+    public void tick(MinecraftClient client) {
+        if (!enabled) return;
+        if (client.player == null || client.world == null) return;
+        if (client.currentScreen != null) return;
+
+        tickCounter++;
+
+        if (currentTarget == null || tickCounter % SEARCH_INTERVAL == 0) {
+            currentTarget = findNearestCobweb(client);
+            if (currentTarget == null) {
+                releaseKeys(client);
+                if (tickCounter % 100 == 0) {
+                    client.player.sendMessage(
+                            Text.literal("[CobwebMiner] \u00a77Keine Spinnweben in der Naehe gefunden..."), false);
+                }
+                return;
+            }
+        }
+
+        if (client.world.getBlockState(currentTarget).getBlock() != Blocks.COBWEB) {
+            currentTarget = null;
+            return;
+        }
+
+        ClientPlayerEntity player = client.player;
+        Vec3d playerEye = player.getEyePos();
+        Vec3d targetCenter = Vec3d.ofCenter(currentTarget);
+        double distance = playerEye.distanceTo(targetCenter);
+
+        if (distance <= REACH) {
+            releaseKeys(client);
+            lookAt(player, targetCenter);
+            Direction face = getClosestFace(playerEye, currentTarget);
+            int shearsSlot = findShearsInHotbar(client);
+
+            if (shearsSlot >= 0) {
+                int previousSlot = player.getInventory().selectedSlot;
+                player.getInventory().selectedSlot = shearsSlot;
+                BlockHitResult hitResult = new BlockHitResult(targetCenter, face, currentTarget, false);
+                client.interactionManager.interactBlock(player, Hand.MAIN_HAND, hitResult);
+                player.swingHand(Hand.MAIN_HAND);
+                player.getInventory().selectedSlot = previousSlot;
+            } else {
+                client.interactionManager.attackBlock(currentTarget, face);
+                player.swingHand(Hand.MAIN_HAND);
+            }
+
+            totalMined++;
+            currentTarget = null;
+        } else {
+            moveToward(client, player, targetCenter);
+        }
+    }
+
+    private int findShearsInHotbar(MinecraftClient client) {
+        if (client.player == null) return -1;
+        var inventory = client.player.getInventory();
+        for (int i = 0; i < 9; i++) {
+            if (inventory.getStack(i).getItem() == Items.SHEARS) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private BlockPos findNearestCobweb(MinecraftClient client) {
+        ClientPlayerEntity player = client.player;
+        BlockPos origin = player.getBlockPos();
+        int chunkX = origin.getX() >> 4;
+        int chunkZ = origin.getZ() >> 4;
+        int centerY = origin.getY();
+
+        List<BlockPos> candidates = new ArrayList<>();
+
+        for (int cx = -SEARCH_RADIUS_CHUNKS; cx <= SEARCH_RADIUS_CHUNKS; cx++) {
+            for (int cz = -SEARCH_RADIUS_CHUNKS; cz <= SEARCH_RADIUS_CHUNKS; cz++) {
+                WorldChunk chunk = client.world.getChunk(chunkX + cx, chunkZ + cz);
+                if (chunk == null || chunk.isEmpty()) continue;
+
+                int worldChunkX = (chunkX + cx) << 4;
+                int worldChunkZ = (chunkZ + cz) << 4;
+
+                int yMin = Math.max(client.world.getBottomY(), centerY - Y_RANGE);
+                int yMax = Math.min(client.world.getTopY() - 1, centerY + Y_RANGE);
+
+                for (int x = 0; x < 16; x++) {
+                    for (int z = 0; z < 16; z++) {
+                        for (int y = yMin; y <= yMax; y++) {
+                            BlockPos pos = new BlockPos(worldChunkX + x, y, worldChunkZ + z);
+                            if (client.world.getBlockState(pos).getBlock() == Blocks.COBWEB) {
+                                candidates.add(pos);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (candidates.isEmpty()) return null;
+
+        Vec3d playerVec = player.getPos();
+        candidates.sort(Comparator.comparingDouble(pos ->
+                playerVec.squaredDistanceTo(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5)));
+
+        return candidates.get(0);
+    }
+
+    private void moveToward(MinecraftClient client, ClientPlayerEntity player, Vec3d target) {
+        double dx = target.x - player.getX();
+        double dz = target.z - player.getZ();
+        double dy = target.y - player.getEyeY();
+
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
+
+        player.setYaw(yaw);
+        player.setPitch(Math.max(-89f, Math.min(89f, pitch)));
+
+        client.options.forwardKey.setPressed(true);
+        client.options.sprintKey.setPressed(true);
+        client.options.backKey.setPressed(false);
+
+        if (target.y > player.getY() + 1.0) {
+            if (player.isOnGround()) {
+                client.options.jumpKey.setPressed(true);
+            }
+        } else {
+            client.options.jumpKey.setPressed(false);
+        }
+    }
+
+    private void lookAt(ClientPlayerEntity player, Vec3d target) {
+        double dx = target.x - player.getX();
+        double dz = target.z - player.getZ();
+        double dy = target.y - player.getEyeY();
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
+        player.setYaw(yaw);
+        player.setPitch(Math.max(-89f, Math.min(89f, pitch)));
+    }
+
+    private Direction getClosestFace(Vec3d playerEye, BlockPos block) {
+        double bx = block.getX() + 0.5;
+        double by = block.getY() + 0.5;
+        double bz = block.getZ() + 0.5;
+
+        double dx = playerEye.x - bx;
+        double dy = playerEye.y - by;
+        double dz = playerEye.z - bz;
+
+        double ax = Math.abs(dx);
+        double ay = Math.abs(dy);
+        double az = Math.abs(dz);
+
+        if (ax > ay && ax > az) return dx > 0 ? Direction.EAST : Direction.WEST;
+        if (ay > az) return dy > 0 ? Direction.UP : Direction.DOWN;
+        return dz > 0 ? Direction.SOUTH : Direction.NORTH;
+    }
+
+    private void releaseKeys(MinecraftClient client) {
+        if (client.options == null) return;
+        client.options.forwardKey.setPressed(false);
+        client.options.sprintKey.setPressed(false);
+        client.options.jumpKey.setPressed(false);
+        client.options.backKey.setPressed(false);
+    }
+}
